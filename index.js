@@ -1,6 +1,7 @@
 const core = require("@actions/core");
 const fs = require("fs-extra");
 const { spawn, execSync } = require("child_process");
+const { writesReadyMarker, removeStaleMarker, waitForCapture, reportCapture } = require("./capture-ready");
 
 async function run() {
   try {
@@ -191,11 +192,17 @@ async function run() {
     const outStream = fs.openSync("/tmp/roc-stdout.log", "a");
     const errStream = fs.openSync("/tmp/roc-stderr.log", "a");
 
+    const markerRemoved = removeStaleMarker();
+    if (!markerRemoved) core.warning("Could not remove an earlier Secure CI readiness marker");
+
     core.info(`Starting Secure CI (image: ${dockerImage}, egress: ${policy})`);
+    const startedAt = performance.now(); // monotonic: runner clocks are stepped mid-job
     const rocProcess = spawn("sudo", ["docker", ...dockerArgs], {
       detached: true,
       stdio: ["ignore", outStream, errStream],
     });
+    let launchCode = null; // exit code of `docker run -d`
+    rocProcess.on("exit", code => { launchCode = code ?? 1; });
     rocProcess.unref();
 
     core.saveState("rocPid", rocProcess.pid.toString());
@@ -233,9 +240,22 @@ async function run() {
     }
 
 
+    // ── Wait for capture ──────────────────────────────────────────────────
+    // The next step must not start before the sensor can see what it sends. The image is examined
+    // while the sensor starts, so this adds nothing to the head start of an older image. A marker
+    // that could not be removed says nothing about this sensor.
+    const reportsReady = markerRemoved ? writesReadyMarker(dockerImage) : null;
+    if (reportsReady) {
+      const sensorExited = () => launchCode !== null && (launchCode !== 0 || containerStopped(dockerImage));
+      reportCapture(await waitForCapture({ startedAt, sensorExited }), core);
+    } else {
+      core.info(reportsReady === false
+        ? "This Secure CI image does not report when capture is ready; waiting 8s"
+        : "Cannot wait for Secure CI to report capture ready; waiting 8s");
+      await sleep(Math.max(0, startedAt + 8000 - performance.now()));
+    }
+
     // ── Health check ──────────────────────────────────────────────────────
-    // Wait longer to account for image pull time on first run
-    await sleep(8000);
     try {
       // Check running first, then exited (container may have crashed immediately)
       let cid = execSync(
@@ -526,6 +546,20 @@ function buildPolicyYAML(policy, domains, ips, cidrs) {
     cidrs.forEach(c => lines.push(`    - ${c}`));
   }
   return lines.join("\n") + "\n";
+}
+
+// containerStopped tells whether the newest container of the image is no longer running. False
+// when that cannot be determined.
+function containerStopped(image) {
+  try {
+    const state = execSync(
+      `sudo docker ps -a --filter "ancestor=${image}" --format "{{.State}}" | head -1`,
+      { encoding: "utf8", timeout: 10_000 }
+    ).trim();
+    return state === "exited" || state === "dead";
+  } catch (_) {
+    return false;
+  }
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }

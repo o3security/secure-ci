@@ -8,6 +8,7 @@
         "build:main": "ncc build index.js -o dist",
         "build:post": "ncc build post.js -o dist/post",
         "build:interceptor": "ncc build egress-interceptor.js -o dist/interceptor",
+        "test": "node --test",
         "dev": "node index.js"
     },
     "dependencies": {
